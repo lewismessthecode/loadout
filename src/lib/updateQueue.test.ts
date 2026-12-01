@@ -50,4 +50,37 @@ describe("selected update queue", () => {
     await runUpdateQueue({ requests: [], apply: async ({ planId }) => { calls.push(planId); return backup("unused"); }, onProgress: () => {} });
     expect(calls).toEqual([]);
   });
+
+  it("stops before starting queued items when aborted and marks an aborted in-flight item as cancelled", async () => {
+    const calls: string[] = [];
+    const progress = new Map<string, UpdateProgress>();
+    const controller = new AbortController();
+    let rejectSecond: (err: Error) => void = () => {};
+    const queue = runUpdateQueue({
+      requests: [
+        { skillId: "one", planId: "plan-one" },
+        { skillId: "two", planId: "plan-two" },
+        { skillId: "three", planId: "plan-three" },
+      ],
+      signal: controller.signal,
+      apply: async ({ planId }) => {
+        calls.push(planId);
+        if (planId === "plan-one") return backup("one");
+        return new Promise<UpdateOutcome>((_, reject) => {
+          rejectSecond = reject;
+        });
+      },
+      onProgress: (id, value) => { progress.set(id, value); },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls).toEqual(["plan-one", "plan-two"]);
+    controller.abort();
+    rejectSecond(new Error("Update cancelled."));
+    await queue;
+    expect(calls).toEqual(["plan-one", "plan-two"]);
+    expect(progress.get("one")).toEqual({ status: "updated", outcome: backup("one") });
+    expect(progress.get("two")).toEqual({ status: "cancelled" });
+    expect(progress.has("three")).toBe(false);
+  });
 });

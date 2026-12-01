@@ -7,24 +7,34 @@ use crate::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use flate2::read::GzDecoder;
+use sha1::Digest as _;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+use tar::Archive;
 
 type Result<T> = std::result::Result<T, String>;
 const STALE: &str = "Installation changed. Check for updates again.";
+const CANCELLED: &str = "Update cancelled.";
+const PLAN_TTL_SECS: u64 = 1800;
+const MAX_CACHED_ARCHIVES: usize = 8;
+const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ARCHIVE_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CHECK_CONCURRENCY: usize = 6;
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static GH_CLI_TOKEN: OnceLock<Option<String>> = OnceLock::new();
 fn nonce() -> String {
     format!(
         "{}-{}-{}",
@@ -88,15 +98,24 @@ struct Candidate {
     _lock_bytes: Vec<u8>,
     lock_path: PathBuf,
 }
+#[derive(Clone)]
 struct Plan {
     candidate: Candidate,
     commit: String,
     folder_sha: String,
     created: Instant,
 }
+struct CachedArchive {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    created: Instant,
+}
 #[derive(Default)]
 pub struct Updates {
     plans: Mutex<HashMap<String, Plan>>,
+    archives: Mutex<HashMap<(String, String), CachedArchive>>,
+    cancelled_ops: Mutex<HashSet<String>>,
+    active_children: Mutex<Vec<(String, u32)>>,
 }
 
 fn ineligible(reason: String) -> UpdateState {
@@ -321,35 +340,82 @@ fn fingerprint(path: &Path) -> Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-trait Remote {
+trait Remote: Sync {
     fn get(&self, path: &str) -> Result<Value>;
 }
+fn valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+fn find_gh_binary() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs.into_iter()
+        .map(|d| d.join("gh"))
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+fn github_token() -> Option<String> {
+    if let Some(t) = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| valid_token(s))
+    {
+        return Some(t);
+    }
+    GH_CLI_TOKEN
+        .get_or_init(|| {
+            let gh = find_gh_binary()?;
+            let out = Command::new(gh)
+                .args(["auth", "token"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            valid_token(&token).then_some(token)
+        })
+        .clone()
+}
 struct Github;
-impl Remote for Github {
-    fn get(&self, path: &str) -> Result<Value> {
-        let output = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+impl Github {
+    fn request(url: &str, token: Option<&str>, out_path: &Path, max_bytes: u64, max_secs: u64) -> Result<u16> {
         let mut cmd = Command::new("/usr/bin/curl");
         cmd.args([
             "-q",
             "--silent",
             "--show-error",
-            "--fail",
+            "--location",
             "--proto",
+            "=https",
+            "--proto-redir",
             "=https",
             "--connect-timeout",
             "10",
             "--max-time",
-            "30",
+            &max_secs.to_string(),
             "--max-filesize",
-            "16777216",
+            &max_bytes.to_string(),
+            "-w",
+            "%{http_code}",
             "--config",
             "-",
             "-o",
         ])
-        .arg(output.path())
-        .arg(format!("https://api.github.com{path}"))
+        .arg(out_path)
+        .arg(url)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
         let mut child = cmd
             .spawn()
@@ -357,31 +423,54 @@ impl Remote for Github {
         let mut config =
             "header = \"Accept: application/vnd.github+json\"\nheader = \"User-Agent: Loadout\"\n"
                 .to_string();
-        if let Some(token) = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .or_else(|| std::env::var("GH_TOKEN").ok())
-            .filter(|s| {
-                s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            })
-        {
+        if let Some(token) = token {
             config.push_str(&format!("header = \"Authorization: Bearer {token}\"\n"));
         }
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(config.as_bytes())
-            .map_err(|_| "Cannot configure GitHub request")?;
-        if !child
-            .wait()
-            .map_err(|_| "GitHub request interrupted")?
-            .success()
-        {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(config.as_bytes())
+                .map_err(|_| "Cannot configure GitHub request")?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|_| "GitHub request interrupted")?;
+        if !out.status.success() {
             return Err(
                 "GitHub request failed. Check your connection, repository access, or API limit."
                     .into(),
             );
+        }
+        let code_str = String::from_utf8_lossy(&out.stdout);
+        code_str
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "GitHub returned an invalid HTTP status".into())
+    }
+}
+impl Remote for Github {
+    fn get(&self, path: &str) -> Result<Value> {
+        let output = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        let url = format!("https://api.github.com{path}");
+        let token = github_token();
+        let mut status = Self::request(&url, token.as_deref(), output.path(), 16777216, 30)?;
+        if status == 401 && token.is_some() {
+            status = Self::request(&url, None, output.path(), 16777216, 30)?;
+        }
+        match status {
+            200..=299 => {}
+            403 | 429 => {
+                return Err(
+                    "GitHub API rate limit exceeded. Try again later or sign in with gh / GITHUB_TOKEN."
+                        .into(),
+                );
+            }
+            404 => return Err("Repository or branch was not found on GitHub.".into()),
+            _ => {
+                return Err(
+                    "GitHub request failed. Check your connection, repository access, or API limit."
+                        .into(),
+                );
+            }
         }
         if output
             .as_file()
@@ -413,11 +502,11 @@ struct RemoteTree {
     entries: HashMap<String, (String, String)>,
 }
 fn remote_tree(remote: &impl Remote, repo: &str, reference: Option<&str>) -> Result<RemoteTree> {
-    let reference = match reference {
-        Some(v) => v.to_string(),
-        None => text(&remote.get(&format!("/repos/{repo}"))?, "default_branch")?.to_string(),
+    let commit_ref = match reference {
+        Some(v) => encode(v),
+        None => "HEAD".to_string(),
     };
-    let commit = remote.get(&format!("/repos/{repo}/commits/{}", encode(&reference)))?;
+    let commit = remote.get(&format!("/repos/{repo}/commits/{commit_ref}"))?;
     let commit_sha = text(&commit, "sha")?.to_string();
     let tree_sha = text(&commit["commit"]["tree"], "sha")?.to_string();
     if !sha(&commit_sha) || !sha(&tree_sha) {
@@ -500,8 +589,26 @@ impl Updates {
                 .or_default()
                 .push(c);
         }
-        for ((repo, reference), candidates) in groups {
-            let tree = remote_tree(remote, &repo, reference.as_deref());
+        let work: Mutex<Vec<((String, Option<String>), Vec<Candidate>)>> =
+            Mutex::new(groups.into_iter().rev().collect());
+        let fetched: Mutex<Vec<(Vec<Candidate>, Result<RemoteTree>)>> = Mutex::new(Vec::new());
+        let worker_count = {
+            let len = work.lock().unwrap().len();
+            len.min(MAX_CHECK_CONCURRENCY).max(1)
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    while let Some(((repo, reference), group_candidates)) =
+                        work.lock().unwrap().pop()
+                    {
+                        let tree = remote_tree(remote, &repo, reference.as_deref());
+                        fetched.lock().unwrap().push((group_candidates, tree));
+                    }
+                });
+            }
+        });
+        for (candidates, tree) in fetched.into_inner().unwrap() {
             for c in candidates {
                 let state = match &tree {
                     Err(message) => UpdateState::Failed {
@@ -544,7 +651,7 @@ impl Updates {
                                 };
                                 let mut plans = self.plans.lock().map_err(|e| e.to_string())?;
                                 plans.retain(|_, p| {
-                                    p.created.elapsed() < Duration::from_secs(1800)
+                                    p.created.elapsed() < Duration::from_secs(PLAN_TTL_SECS)
                                         && p.candidate.skill.id != c.skill.id
                                 });
                                 plans.insert(
@@ -569,17 +676,232 @@ impl Updates {
         }
         Ok(results)
     }
+    pub fn cancel(&self, op_id: &str) {
+        if let Ok(mut ops) = self.cancelled_ops.lock() {
+            if ops.len() > 256 {
+                ops.clear();
+            }
+            ops.insert(op_id.to_string());
+        }
+        if let Ok(children) = self.active_children.lock() {
+            for (id, pid) in children.iter() {
+                if id == op_id {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+    }
+    fn is_cancelled(&self, op_id: Option<&str>) -> bool {
+        let Some(op_id) = op_id else {
+            return false;
+        };
+        self.cancelled_ops
+            .lock()
+            .map(|ops| ops.contains(op_id))
+            .unwrap_or(false)
+    }
     pub fn apply(&self, home: &Path, id: &str) -> Result<UpdateOutcome> {
+        self.apply_op(home, id, None)
+    }
+    pub fn apply_op(&self, home: &Path, id: &str, op_id: Option<&str>) -> Result<UpdateOutcome> {
         let plan = self
             .plans
             .lock()
             .map_err(|e| e.to_string())?
             .remove(id)
             .ok_or("Update plan expired. Check for updates again.")?;
-        if plan.created.elapsed() > Duration::from_secs(1800) {
+        if plan.created.elapsed() > Duration::from_secs(PLAN_TTL_SECS) {
             return Err("Update plan expired. Check for updates again.".into());
         }
-        self.apply_with(home, plan, materialize)
+        if self.is_cancelled(op_id) {
+            if let Ok(mut plans) = self.plans.lock() {
+                plans.insert(id.to_string(), plan);
+            }
+            return Err(CANCELLED.into());
+        }
+        let backup_plan = plan.clone();
+        let result = self.apply_with(home, plan, |p, isolated| {
+            self.materialize_cached(p, isolated, op_id)
+        });
+        if matches!(&result, Err(err) if err == CANCELLED)
+            && backup_plan.created.elapsed() < Duration::from_secs(PLAN_TTL_SECS)
+        {
+            if let Ok(mut plans) = self.plans.lock() {
+                plans.insert(id.to_string(), backup_plan);
+            }
+        }
+        result
+    }
+    fn materialize_cached(&self, plan: &Plan, isolated: &Path, op_id: Option<&str>) -> Result<PathBuf> {
+        if self.is_cancelled(op_id) {
+            return Err(CANCELLED.into());
+        }
+        let key = (plan.candidate.repo.clone(), plan.commit.clone());
+        let cached_root = {
+            let mut archives = self.archives.lock().map_err(|e| e.to_string())?;
+            archives.retain(|_, v| {
+                v.created.elapsed() < Duration::from_secs(PLAN_TTL_SECS) && v.root.is_dir()
+            });
+            archives.get(&key).map(|v| v.root.clone())
+        };
+        let archive_root = match cached_root {
+            Some(root) => root,
+            None => {
+                let archive = self.download_and_unpack_archive(
+                    &plan.candidate.repo,
+                    &plan.commit,
+                    op_id,
+                )?;
+                let root = archive.root.clone();
+                let mut archives = self.archives.lock().map_err(|e| e.to_string())?;
+                while archives.len() >= MAX_CACHED_ARCHIVES {
+                    if let Some(oldest_key) = archives
+                        .iter()
+                        .min_by_key(|(_, v)| v.created)
+                        .map(|(k, _)| k.clone())
+                    {
+                        archives.remove(&oldest_key);
+                    } else {
+                        break;
+                    }
+                }
+                archives.insert(key, archive);
+                root
+            }
+        };
+        stage_from_archive(&archive_root, plan, isolated)
+    }
+    fn download_and_unpack_archive(
+        &self,
+        repo: &str,
+        commit: &str,
+        op_id: Option<&str>,
+    ) -> Result<CachedArchive> {
+        let tgz = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        let token = github_token();
+        if let Some(token) = token.as_deref() {
+            let api_url = format!("https://api.github.com/repos/{repo}/tarball/{commit}");
+            let status = self.download_file(&api_url, Some(token), tgz.path(), op_id)?;
+            if status == 401 {
+                let codeload_url = format!("https://codeload.github.com/{repo}/tar.gz/{commit}");
+                let fallback = self.download_file(&codeload_url, None, tgz.path(), op_id)?;
+                check_archive_http_status(fallback)?;
+            } else {
+                check_archive_http_status(status)?;
+            }
+        } else {
+            let codeload_url = format!("https://codeload.github.com/{repo}/tar.gz/{commit}");
+            let status = self.download_file(&codeload_url, None, tgz.path(), op_id)?;
+            check_archive_http_status(status)?;
+        }
+        if self.is_cancelled(op_id) {
+            return Err(CANCELLED.into());
+        }
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        unpack_tarball(tgz.path(), &root)?;
+        Ok(CachedArchive {
+            _dir: dir,
+            root,
+            created: Instant::now(),
+        })
+    }
+    fn download_file(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        out_path: &Path,
+        op_id: Option<&str>,
+    ) -> Result<u16> {
+        if self.is_cancelled(op_id) {
+            return Err(CANCELLED.into());
+        }
+        let mut cmd = Command::new("/usr/bin/curl");
+        cmd.args([
+            "-q",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            &MAX_ARCHIVE_DOWNLOAD_BYTES.to_string(),
+            "-w",
+            "%{http_code}",
+            "--config",
+            "-",
+            "-o",
+        ])
+        .arg(out_path)
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "Cannot start archive download".to_string())?;
+        let pid = child.id();
+        if let Some(op) = op_id {
+            if let Ok(mut children) = self.active_children.lock() {
+                children.push((op.to_string(), pid));
+            }
+        }
+        let mut config =
+            "header = \"Accept: application/vnd.github+json\"\nheader = \"User-Agent: Loadout\"\n"
+                .to_string();
+        if let Some(token) = token {
+            config.push_str(&format!("header = \"Authorization: Bearer {token}\"\n"));
+        }
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(config.as_bytes());
+        }
+        let status = loop {
+            if self.is_cancelled(op_id) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(op) = op_id {
+                    if let Ok(mut children) = self.active_children.lock() {
+                        children.retain(|(id, p)| !(id == op && *p == pid));
+                    }
+                }
+                return Err(CANCELLED.into());
+            }
+            if let Some(exit) = child
+                .try_wait()
+                .map_err(|_| "Archive download interrupted")?
+            {
+                break exit;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if let Some(op) = op_id {
+            if let Ok(mut children) = self.active_children.lock() {
+                children.retain(|(id, p)| !(id == op && *p == pid));
+            }
+        }
+        if !status.success() {
+            if self.is_cancelled(op_id) {
+                return Err(CANCELLED.into());
+            }
+            return Err("Failed to download the update archive from GitHub.".into());
+        }
+        let mut code_str = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut code_str);
+        }
+        code_str
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "GitHub returned an invalid HTTP status".into())
     }
     fn apply_with(
         &self,
@@ -644,7 +966,16 @@ fn validate_stage_files(path: &Path) -> Result<()> {
     Ok(())
 }
 pub(crate) fn executable(name: &str) -> Result<PathBuf> {
-    if let Some(path) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+    let mut dirs: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    if let Some(path) = dirs
+        .into_iter()
         .map(|p| p.join(name))
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
     {
@@ -669,172 +1000,218 @@ pub(crate) fn executable(name: &str) -> Result<PathBuf> {
         }
     }
     Err(format!(
-        "{name} is unavailable. Install Node.js to update skills."
+        "{name} is unavailable. Install Node.js to install skills."
     ))
 }
-fn node_path(npx: &Path) -> std::ffi::OsString {
-    let mut paths = vec![npx.parent().unwrap().to_path_buf()];
-    paths.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    std::env::join_paths(paths).unwrap_or_default()
+
+fn check_archive_http_status(status: u16) -> Result<()> {
+    match status {
+        200..=299 => Ok(()),
+        403 | 429 => Err(
+            "GitHub archive download was rate-limited. Try again later or sign in with gh / GITHUB_TOKEN."
+                .into(),
+        ),
+        404 => Err("The reviewed commit or repository archive was not found on GitHub.".into()),
+        _ => Err("Failed to download the update archive from GitHub.".into()),
+    }
 }
 
-fn materializer_command(npx: &Path, plan: &Plan, isolated: &Path) -> Command {
-    let mut cmd = Command::new(npx);
-    let folder = Path::new(&plan.candidate.skill_path)
-        .parent()
-        .unwrap()
-        .to_string_lossy();
-    let source = if folder.is_empty() {
-        plan.candidate.repo.clone()
-    } else {
-        format!("{}/{}", plan.candidate.repo, folder)
-    };
-    cmd.args(["-y", "skills@1.7.4", "add"])
-        .arg(format!("{source}#{}", plan.commit))
-        .args([
-            "--skill",
-            &plan.candidate.key,
-            "-g",
-            "-y",
-            "-a",
-            "codex",
-            "--json",
-        ])
-        .current_dir(isolated)
-        .env("PATH", node_path(npx))
-        .env("HOME", isolated)
-        .env("XDG_STATE_HOME", isolated.join("state"))
-        .env("XDG_DATA_HOME", isolated.join("data"))
-        .env("XDG_CONFIG_HOME", isolated.join("config"))
-        .env("XDG_CACHE_HOME", isolated.join("cache"))
-        .env("npm_config_cache", isolated.join("npm-cache"))
-        .env("NPM_CONFIG_CACHE", isolated.join("npm-cache"))
-        .env("npm_config_userconfig", isolated.join("npmrc"))
-        .env("NPM_CONFIG_USERCONFIG", isolated.join("npmrc"))
-        .env("CODEX_HOME", isolated.join(".codex"))
-        .env("SKILLS_NO_TELEMETRY", "1")
-        .env("DO_NOT_TRACK", "1")
-        .env("CI", "1")
-        .env("NO_COLOR", "1")
-        .env_remove("LOADOUT_HOME")
-        .env_remove("NODE_OPTIONS")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    cmd
-}
-fn installer_json(bytes: &[u8]) -> Result<Value> {
-    // Some npm launchers print notices before the CLI's final JSON array.
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'[' {
-            if let Ok(value) = serde_json::from_slice::<Value>(&bytes[index..]) {
-                if value.is_array() {
-                    return Ok(value);
+fn safe_archive_rel(path: &Path) -> Option<PathBuf> {
+    let mut comps = path.components();
+    comps.next()?;
+    let mut out = PathBuf::new();
+    for c in comps {
+        match c {
+            Component::Normal(part) => {
+                if part.to_string_lossy().contains('\\') {
+                    return None;
                 }
+                out.push(part);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn unpack_tarball(tgz_path: &Path, dest_root: &Path) -> Result<()> {
+    let file = fs::File::open(tgz_path).map_err(|e| e.to_string())?;
+    let decoder = GzDecoder::new(std::io::BufReader::new(file));
+    let mut archive = Archive::new(decoder);
+    let mut total_bytes: u64 = 0;
+    let entries = archive.entries().map_err(|_| "Invalid update archive")?;
+    for entry in entries {
+        let mut entry = entry.map_err(|_| "Corrupted update archive entry")?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_pax_global_extensions()
+            || entry_type.is_pax_local_extensions()
+            || entry_type.is_gnu_longname()
+            || entry_type.is_gnu_longlink()
+        {
+            continue;
+        }
+        let raw_path = entry
+            .path()
+            .map_err(|_| "Invalid path in update archive")?
+            .into_owned();
+        let Some(rel) = safe_archive_rel(&raw_path) else {
+            continue;
+        };
+        let target = dest_root.join(&rel);
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        } else if entry_type.is_file() {
+            let size = entry.header().size().map_err(|e| e.to_string())?;
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > MAX_ARCHIVE_UNPACK_BYTES {
+                return Err("Update archive exceeded the unpacked size limit".into());
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mode = entry.header().mode().unwrap_or(0o644);
+            let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
+            let copied = std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            if copied != size {
+                return Err("Truncated file in update archive".into());
+            }
+            let perm = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            fs::set_permissions(&target, fs::Permissions::from_mode(perm))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_tree(src: &Path, dst: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if m.file_type().is_symlink() || !m.is_dir() {
+        return Err("Update source directory is missing or contains unsupported links".into());
+    }
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let out = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("Staged skill contains unsupported links or special files".into());
+        } else if meta.is_dir() {
+            copy_dir_tree(&path, &out)?;
+        } else if meta.is_file() {
+            fs::copy(&path, &out).map_err(|e| e.to_string())?;
+            let perm = if meta.permissions().mode() & 0o111 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            fs::set_permissions(&out, fs::Permissions::from_mode(perm))
+                .map_err(|e| e.to_string())?;
+        } else {
+            return Err("Staged skill contains unsupported links or special files".into());
+        }
+    }
+    Ok(())
+}
+
+fn git_tree_sha(path: &Path) -> Result<String> {
+    fn tree_digest(dir: &Path) -> Result<Option<[u8; 20]>> {
+        struct Entry {
+            sort_key: String,
+            mode: &'static [u8],
+            name: Vec<u8>,
+            sha: [u8; 20],
+        }
+        let mut items = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let p = entry.path();
+            let name_os = entry.file_name();
+            let name_str = name_os.to_string_lossy();
+            let name_bytes = name_os.as_encoded_bytes().to_vec();
+            let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+            if meta.file_type().is_symlink() {
+                return Err("Staged skill contains unsupported links or special files".into());
+            } else if meta.is_dir() {
+                if let Some(sub_sha) = tree_digest(&p)? {
+                    items.push(Entry {
+                        sort_key: format!("{name_str}/"),
+                        mode: b"40000",
+                        name: name_bytes,
+                        sha: sub_sha,
+                    });
+                }
+            } else if meta.is_file() {
+                let bytes = fs::read(&p).map_err(|e| e.to_string())?;
+                let header = format!("blob {}\0", bytes.len());
+                let mut h = sha1::Sha1::new();
+                h.update(header.as_bytes());
+                h.update(&bytes);
+                let digest: [u8; 20] = h.finalize().into();
+                let mode = if meta.permissions().mode() & 0o111 != 0 {
+                    b"100755".as_slice()
+                } else {
+                    b"100644".as_slice()
+                };
+                items.push(Entry {
+                    sort_key: name_str.into_owned(),
+                    mode,
+                    name: name_bytes,
+                    sha: digest,
+                });
+            } else {
+                return Err("Staged skill contains unsupported links or special files".into());
             }
         }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        items.sort_by(|a, b| a.sort_key.as_bytes().cmp(b.sort_key.as_bytes()));
+        let mut body = Vec::new();
+        for item in items {
+            body.extend_from_slice(item.mode);
+            body.push(b' ');
+            body.extend_from_slice(&item.name);
+            body.push(0);
+            body.extend_from_slice(&item.sha);
+        }
+        let header = format!("tree {}\0", body.len());
+        let mut h = sha1::Sha1::new();
+        h.update(header.as_bytes());
+        h.update(&body);
+        Ok(Some(h.finalize().into()))
     }
-    Err("Installer returned invalid JSON".into())
+    let digest = match tree_digest(path)? {
+        Some(d) => d,
+        None => {
+            let mut h = sha1::Sha1::new();
+            h.update(b"tree 0\0");
+            h.finalize().into()
+        }
+    };
+    Ok(hex::encode(digest))
 }
 
-fn materialize(plan: &Plan, isolated: &Path) -> Result<PathBuf> {
-    materialize_with(&executable("npx")?, plan, isolated)
-}
-fn materialize_with(npx: &Path, plan: &Plan, isolated: &Path) -> Result<PathBuf> {
-    let stdout = tempfile::NamedTempFile::new_in(isolated).map_err(|e| e.to_string())?;
-    let mut command = materializer_command(npx, plan, isolated);
-    use std::os::unix::process::CommandExt;
-    command
-        .process_group(0)
-        .stdout(stdout.reopen().map_err(|e| e.to_string())?);
-    let mut child = command
-        .spawn()
-        .map_err(|_| "Cannot start isolated skills installer")?;
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|_| "Isolated installer wait failed")?
-        {
-            break status;
-        }
-        if started.elapsed() > Duration::from_secs(180)
-            || stdout
-                .as_file()
-                .metadata()
-                .map_err(|e| e.to_string())?
-                .len()
-                > 2097152
-        {
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", "--", &format!("-{}", child.id())])
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Isolated installer timed out or exceeded the output limit. Existing files were preserved.".into());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+fn stage_from_archive(archive_root: &Path, plan: &Plan, isolated: &Path) -> Result<PathBuf> {
+    let folder = Path::new(&plan.candidate.skill_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let src = if folder.as_os_str().is_empty() {
+        archive_root.to_path_buf()
+    } else {
+        archive_root.join(folder)
     };
-    if !status.success() {
-        return Err(
-            "Isolated skills installation failed. Your existing files were preserved.".into(),
-        );
+    if !src.is_dir() {
+        return Err("The tracked skill path is missing in the downloaded archive".into());
     }
-    let bytes = fs::read(stdout.path()).map_err(|e| e.to_string())?;
-    let results = installer_json(&bytes)?;
-    let rows = results
-        .as_array()
-        .filter(|v| v.len() == 1)
-        .ok_or("Installer returned an unexpected skill count")?;
-    let row = &rows[0];
-    let staged = isolated.join(".agents/skills").join(&plan.candidate.key);
-    if text(row, "status")? != "installed"
-        || text(row, "name")? != plan.candidate.key
-        || text(row, "source")? != plan.candidate.repo
-        || text(row, "ref")? != plan.commit
-        || text(row, "scope")? != "global"
-        || Path::new(text(row, "path")?) != staged
-        || !row
-            .get("hash")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err("Installer result did not match the reviewed skill".into());
-    }
-    let (_, lock) = strict_lock(&isolated.join("state/skills/.skill-lock.json"))?;
-    let entries = lock["skills"].as_object().unwrap();
-    if entries.len() != 1 {
-        return Err("Installer created unexpected tracking entries".into());
-    }
-    let roots = fs::read_dir(isolated.join(".agents/skills"))
-        .map_err(|e| e.to_string())?
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
-    if roots.len() != 1 || roots[0].file_name() != plan.candidate.key.as_str() {
-        return Err("Installer created unexpected canonical directories".into());
-    }
-    if row.get("agents") != Some(&json!(["Codex"])) {
-        return Err("Installer used unexpected agent targets".into());
-    }
-    let entry = entries
-        .get(&plan.candidate.key)
-        .ok_or("Installer did not write a tracking entry")?;
-    if text(entry, "sourceType")? != "github"
-        || text(entry, "source")? != plan.candidate.repo
-        || text(entry, "sourceUrl")?.trim_end_matches(".git")
-            != format!("https://github.com/{}", plan.candidate.repo)
-        || text(entry, "skillPath")? != plan.candidate.skill_path
-        || text(entry, "ref")? != plan.commit
-        || text(entry, "skillFolderHash")? != plan.folder_sha
-    {
-        return Err(
-            "Staged source, path, or upstream hash did not match the reviewed update".into(),
-        );
-    }
+    let staged = isolated.join(&plan.candidate.key);
+    copy_dir_tree(&src, &staged)?;
     if !staged.join("SKILL.md").is_file() {
-        return Err("Installer produced no SKILL.md".into());
+        return Err("Downloaded skill produced no SKILL.md".into());
+    }
+    if git_tree_sha(&staged)? != plan.folder_sha {
+        return Err("Staged source, path, or upstream hash did not match the reviewed update".into());
     }
     Ok(staged)
 }
@@ -863,6 +1240,9 @@ enum Phase {
 }
 fn transaction_dir(home: &Path) -> PathBuf {
     home.join(".agents/loadout-transactions")
+}
+fn backup_dir(home: &Path) -> PathBuf {
+    home.join(".agents/loadout-backups")
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("No parent directory")?)
@@ -906,7 +1286,9 @@ fn publish(home: &Path, plan: &Plan, staged: &Path) -> Result<UpdateOutcome> {
     let mut new_lock = serde_json::to_vec_pretty(&lock).map_err(|e| e.to_string())?;
     new_lock.push(b'\n');
     let target = PathBuf::from(&c.skill.canonical_dir);
-    let backup = target.with_file_name(format!(".loadout-backup-{}-{}", c.key, nonce()));
+    let backups = backup_dir(&c.home);
+    fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+    let backup = backups.join(format!("{}-{}", c.key, nonce()));
     let dir = transaction_dir(home);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let manifest = dir.join(format!("{}.json", nonce()));
@@ -1000,11 +1382,13 @@ pub fn recover(home: &Path) -> Result<()> {
         if tx.phase == Phase::Committed || tx.phase == Phase::Restored {
             continue;
         }
-        if tx.target.parent()
-            != fs::canonicalize(home.join(".agents/skills"))
-                .ok()
-                .as_deref()
-            || tx.backup.parent() != tx.target.parent()
+        let canonical_skills = fs::canonicalize(home.join(".agents/skills")).ok();
+        let canonical_backups = fs::canonicalize(backup_dir(home)).ok();
+        let backup_ok = tx.backup.parent().is_some_and(|p| {
+            Some(p) == canonical_skills.as_deref() || Some(p) == canonical_backups.as_deref()
+        });
+        if tx.target.parent() != canonical_skills.as_deref()
+            || !backup_ok
             || tx.lock_path != lockfile::global_path(home)
         {
             return Err("Unsafe recovery manifest paths".into());
@@ -1017,7 +1401,6 @@ pub fn recover(home: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     const OLD: &str = "1111111111111111111111111111111111111111";
     const NEW: &str = "2222222222222222222222222222222222222222";
     const COMMIT: &str = "3333333333333333333333333333333333333333";
@@ -1062,7 +1445,7 @@ mod tests {
         truncated: bool,
         missing: bool,
         fail: bool,
-        calls: RefCell<Vec<String>>,
+        calls: Mutex<Vec<String>>,
     }
     impl FakeRemote {
         fn new(hash: &str) -> Self {
@@ -1071,13 +1454,13 @@ mod tests {
                 truncated: false,
                 missing: false,
                 fail: false,
-                calls: RefCell::new(vec![]),
+                calls: Mutex::new(vec![]),
             }
         }
     }
     impl Remote for FakeRemote {
         fn get(&self, path: &str) -> Result<Value> {
-            self.calls.borrow_mut().push(path.into());
+            self.calls.lock().unwrap().push(path.into());
             if self.fail {
                 return Err("network unavailable".into());
             }
@@ -1141,7 +1524,7 @@ mod tests {
         f.updates
             .check_with(f.home.path(), &[f.id.clone(), f.id.clone()], &remote)
             .unwrap();
-        assert_eq!(remote.calls.borrow().len(), 2);
+        assert_eq!(remote.calls.lock().unwrap().len(), 2);
         for mode in 0..3 {
             let mut remote = FakeRemote::new(NEW);
             if mode == 0 {
@@ -1354,6 +1737,7 @@ mod tests {
         let f = fixture();
         let plan = checked(&f);
         fs::create_dir_all(transaction_dir(f.home.path())).unwrap();
+        fs::create_dir_all(backup_dir(f.home.path())).unwrap();
         let agents = f.home.path().join(".agents");
         fs::set_permissions(&agents, fs::Permissions::from_mode(0o500)).unwrap();
         let result = f.updates.apply_with(f.home.path(), plan, stage);
@@ -1394,112 +1778,81 @@ mod tests {
         );
     }
     #[test]
-    fn materializer_has_pinned_argv_and_isolated_environment() {
+    fn backup_is_stored_outside_skills_directory() {
         let f = fixture();
         let plan = checked(&f);
-        let isolated = tempfile::tempdir().unwrap();
-        let cmd = materializer_command(Path::new("/opt/node/bin/npx"), &plan, isolated.path());
-        let args: Vec<_> = cmd
-            .get_args()
-            .map(|v| v.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            args,
-            [
-                "-y",
-                "skills@1.7.4",
-                "add",
-                &format!("owner/repo/skills/example#{COMMIT}"),
-                "--skill",
-                "example",
-                "-g",
-                "-y",
-                "-a",
-                "codex",
-                "--json"
-            ]
-        );
-        let env: HashMap<_, _> = cmd
-            .get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|v| v.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        assert_eq!(env["HOME"].as_deref(), isolated.path().to_str());
-        assert_eq!(
-            env["XDG_STATE_HOME"].as_deref(),
-            isolated.path().join("state").to_str()
-        );
-        for (key, rel) in [
-            ("XDG_CONFIG_HOME", "config"),
-            ("XDG_CACHE_HOME", "cache"),
-            ("XDG_DATA_HOME", "data"),
-            ("XDG_STATE_HOME", "state"),
-            ("npm_config_cache", "npm-cache"),
-            ("NPM_CONFIG_CACHE", "npm-cache"),
-            ("npm_config_userconfig", "npmrc"),
-            ("NPM_CONFIG_USERCONFIG", "npmrc"),
-        ] {
-            assert_eq!(env[key].as_deref(), isolated.path().join(rel).to_str());
-        }
-        assert!(env["PATH"].as_ref().unwrap().starts_with("/opt/node/bin:"));
-        assert_eq!(env["LOADOUT_HOME"], None);
-        assert_eq!(env["NODE_OPTIONS"], None);
-        assert_eq!(cmd.get_current_dir(), Some(isolated.path()));
+        let result = f.updates.apply_with(f.home.path(), plan, stage).unwrap();
+        let backup = Path::new(&result.backup_path);
+        assert!(backup.starts_with(fs::canonicalize(backup_dir(f.home.path())).unwrap()));
+        assert!(!backup.starts_with(fs::canonicalize(f.home.path().join(".agents/skills")).unwrap()));
     }
     #[test]
-    fn fake_materializer_executes_in_isolation_and_rejects_staged_hash_mismatch() {
-        let f = fixture();
-        let plan = checked(&f);
-        let before = fingerprint(f.home.path()).unwrap();
-        for hash in [NEW, OLD] {
-            let temp = tempfile::tempdir().unwrap();
-            let isolated = fs::canonicalize(temp.path()).unwrap();
-            let runner = isolated.join("fake-npx");
-            let staged_lock = json!({"version":3,"skills":{"example":{"source":"owner/repo","sourceType":"github","sourceUrl":"https://github.com/owner/repo.git","ref":COMMIT,"skillPath":"skills/example/SKILL.md","skillFolderHash":hash}}});
-            let script = format!(
-                r#"#!/bin/sh
-set -eu
-/usr/bin/env > "$HOME/observed-env"
-printf '%s\n' "$@" > "$HOME/observed-args"
-mkdir -p "$HOME/.agents/skills/example" "$XDG_STATE_HOME/skills"
-printf '%s' 'new body' > "$HOME/.agents/skills/example/SKILL.md"
-cat > "$XDG_STATE_HOME/skills/.skill-lock.json" <<'LOCK'
-{staged_lock}
-LOCK
-printf 'npm launcher notice\n'
-printf '[{{"name":"example","status":"installed","source":"owner/repo","ref":"{COMMIT}","hash":"0000000000000000000000000000000000000000000000000000000000000000","path":"%s/.agents/skills/example","scope":"global","agents":["Codex"],"mode":"copy"}}]\n' "$HOME"
-"#
-            );
-            fs::write(&runner, script).unwrap();
-            fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
-            let result = materialize_with(&runner, &plan, &isolated);
-            if hash == NEW {
-                assert_eq!(result.unwrap(), isolated.join(".agents/skills/example"));
-            } else {
-                assert!(result.unwrap_err().contains("upstream hash"));
-            }
-            let env = fs::read_to_string(isolated.join("observed-env")).unwrap();
-            for (key, suffix) in [
-                ("HOME", ""),
-                ("XDG_CONFIG_HOME", "/config"),
-                ("XDG_DATA_HOME", "/data"),
-                ("XDG_CACHE_HOME", "/cache"),
-                ("XDG_STATE_HOME", "/state"),
-            ] {
-                assert!(
-                    env.lines()
-                        .any(|l| l == format!("{key}={}{suffix}", isolated.display()))
-                );
-            }
-            let args = fs::read_to_string(isolated.join("observed-args")).unwrap();
-            assert!(args.contains(&format!("owner/repo/skills/example#{COMMIT}")));
-            assert!(args.ends_with("-a\ncodex\n--json\n"));
+    fn archive_unpack_and_stage_verify_git_tree_sha_and_reject_mismatch() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let skill_src = src_dir.path().join("owner-repo-deadbeef/skills/example");
+        fs::create_dir_all(skill_src.join("scripts")).unwrap();
+        fs::write(skill_src.join("SKILL.md"), "---\nname: example\n---\nnew body").unwrap();
+        fs::write(skill_src.join("scripts/run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(
+            skill_src.join("scripts/run.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let expected_sha = git_tree_sha(&skill_src).unwrap();
+        let tgz = tempfile::NamedTempFile::new().unwrap();
+        {
+            let enc = flate2::write::GzEncoder::new(tgz.reopen().unwrap(), flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            tar.append_dir_all("owner-repo-deadbeef", src_dir.path().join("owner-repo-deadbeef"))
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
         }
-        assert_eq!(fingerprint(f.home.path()).unwrap(), before);
+        let unpacked = tempfile::tempdir().unwrap();
+        unpack_tarball(tgz.path(), unpacked.path()).unwrap();
+        let f = fixture();
+        let mut plan = checked(&f);
+        plan.folder_sha = expected_sha.clone();
+        let isolated = tempfile::tempdir().unwrap();
+        let staged = stage_from_archive(unpacked.path(), &plan, isolated.path()).unwrap();
+        assert_eq!(staged, isolated.path().join("example"));
+        assert!(staged.join("SKILL.md").is_file());
+        assert_eq!(
+            fs::metadata(staged.join("scripts/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0o111
+        );
+        plan.folder_sha = NEW.into();
+        let isolated_bad = tempfile::tempdir().unwrap();
+        assert!(
+            stage_from_archive(unpacked.path(), &plan, isolated_bad.path())
+                .unwrap_err()
+                .contains("upstream hash")
+        );
+    }
+    #[test]
+    fn cancel_preserves_plan_and_stops_execution() {
+        let f = fixture();
+        let result = f
+            .updates
+            .check_with(
+                f.home.path(),
+                std::slice::from_ref(&f.id),
+                &FakeRemote::new(NEW),
+            )
+            .unwrap();
+        let UpdateState::Available { plan_id, .. } = &result[0].state else {
+            panic!("expected available")
+        };
+        f.updates.cancel("op-1");
+        let err = f
+            .updates
+            .apply_op(f.home.path(), plan_id, Some("op-1"))
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert!(f.updates.plans.lock().unwrap().contains_key(plan_id));
     }
     #[test]
     fn distinct_checked_skills_share_requests_and_both_plans_apply_in_sequence() {
@@ -1535,7 +1888,7 @@ printf '[{{"name":"example","status":"installed","source":"owner/repo","ref":"{C
             .map(|s| s.id.clone())
             .collect::<Vec<_>>();
         let results = f.updates.check_with(f.home.path(), &ids, &remote).unwrap();
-        assert_eq!(remote.0.calls.borrow().len(), 2);
+        assert_eq!(remote.0.calls.lock().unwrap().len(), 2);
         for result in results {
             let UpdateState::Available { plan_id, .. } = result.state else {
                 panic!("expected available")

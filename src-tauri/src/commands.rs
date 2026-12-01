@@ -367,6 +367,8 @@ pub async fn apply_update(
     app: AppHandle,
     state: State<'_, AppState>,
     plan_id: String,
+    operation_id: Option<String>,
+    emit_change: Option<bool>,
 ) -> Cmd<crate::updates::UpdateOutcome> {
     let (home, updates, mutation) = (
         state.home.clone(),
@@ -375,9 +377,15 @@ pub async fn apply_update(
     );
     blocking(move || {
         let _guard = mutation_guard(&mutation, &home)?;
-        let result = updates.apply(&home, &plan_id);
-        let _ = app.emit("skills-changed", ());
+        let result = updates.apply_op(&home, &plan_id, operation_id.as_deref());
+        if emit_change.unwrap_or(true) {
+            let _ = app.emit("skills-changed", ());
+        }
         result
     })
     .await
+}
+#[tauri::command]
+pub fn cancel_updates(state: State<'_, AppState>, operation_id: String) {
+    state.updates.cancel(&operation_id);
 }

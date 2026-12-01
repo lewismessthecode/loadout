@@ -150,4 +150,9 @@ export const en = {
   "update.selectSkill": "Select {name}",
   "update.updateSelected": "Update selected ({n})",
   "update.queueProgress": "{n} of {total} updates finished.",
+  "update.queueStopped": "Stopped after {n} of {total} updates.",
+  "update.stop": "Stop updates",
+  "update.stopping": "Stopping…",
+  "update.cancelled": "Stopped before updating.",
+  "update.updatingProgress": "Updating ({n}/{total})…",
 } as const satisfies Record<string, string>;

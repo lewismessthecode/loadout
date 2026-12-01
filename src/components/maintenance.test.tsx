@@ -126,9 +126,11 @@ describe("available update review", () => {
     expect(html).not.toContain("private-plan");
   });
 
-  it("cannot start an empty update queue", () => {
+  it("cannot start an empty update queue and always keeps the close button enabled", () => {
     const html = render(<UpdatesDialog skills={[skill]} agents={agents} onClose={() => {}} />);
     expect(html).toContain("No updates are available.");
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Update selected \(0\)<\/button>/);
+    expect(html).toMatch(/<button[^>]*>Close<\/button>/);
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>Close<\/button>/);
   });
 });

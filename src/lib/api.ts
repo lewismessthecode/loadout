@@ -14,7 +14,13 @@ export const api = {
   remove: (id: string, paths?: string[]) => invoke<RemoveReport>("remove_skill", { id, paths }),
   inspectUpdates: () => invoke<UpdateInspection[]>("inspect_updates"),
   checkUpdates: (ids: string[]) => invoke<UpdateInspection[]>("check_updates", { ids }),
-  applyUpdate: (planId: string) => invoke<UpdateOutcome>("apply_update", { planId }),
+  applyUpdate: (planId: string, options?: { operationId?: string; emitChange?: boolean }) =>
+    invoke<UpdateOutcome>("apply_update", {
+      planId,
+      operationId: options?.operationId,
+      emitChange: options?.emitChange,
+    }),
+  cancelUpdates: (operationId: string) => invoke<void>("cancel_updates", { operationId }),
   install: (repo: string, agents: string[], operationId: string, skill?: string) =>
     invoke<number>("install", { repo, agents, skill, operationId }),
   onInstallLog: (cb: (event: InstallLog) => void) => listen<InstallLog>("install-log", (e) => cb(e.payload)),

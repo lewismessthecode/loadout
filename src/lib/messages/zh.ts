@@ -152,4 +152,9 @@ export const zh: Record<keyof typeof en, string> = {
   "update.selectSkill": "选择 {name}",
   "update.updateSelected": "更新所选（{n}）",
   "update.queueProgress": "已完成 {n}/{total} 项更新。",
+  "update.queueStopped": "已停止，完成 {n}/{total} 项更新。",
+  "update.stop": "停止更新",
+  "update.stopping": "正在停止…",
+  "update.cancelled": "已停止，未更新此项。",
+  "update.updatingProgress": "正在更新（{n}/{total}）…",
 };

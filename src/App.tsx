@@ -57,8 +57,13 @@ function Shell() {
   const search = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const pending = onSkillsChanged(() => invalidateCatalog(queryClient));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pending = onSkillsChanged(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => invalidateCatalog(queryClient), 250);
+    });
     return () => {
+      if (timer) clearTimeout(timer);
       void pending.then((stop) => stop());
     };
   }, []);
@@ -70,6 +75,13 @@ function Shell() {
   const selected: Skill | null = visible.find((s) => s.id === selectedId) ?? null;
   const eligibleIds = visible.filter((skill) => maintenance.states.get(skill.id)?.status !== "unsupported").map((skill) => skill.id);
   const availableCount = skills.filter((skill) => maintenance.states.get(skill.id)?.status === "available").length;
+  const batch = maintenance.batch;
+  const batchFinished = batch
+    ? batch.skillIds.filter((id) => {
+        const item = batch.progress.get(id);
+        return item && item.status !== "updating" && item.status !== "cancelled";
+      }).length
+    : 0;
 
   useEffect(() => {
     if (skillsQ.isSuccess && selectedId && !visible.some((skill) => skill.id === selectedId)) setSelectedId(null);
@@ -139,7 +151,13 @@ function Shell() {
 
         <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 px-5 pb-2 text-[12px] text-muted">
           <span className="mr-auto tabular-nums" aria-label={t("app.visibleSkills", { n: visible.length })}>{visible.length}</span>
-          {availableCount > 0 && <Button disabled={maintenance.busy !== null} onClick={() => setUpdatesOpen(true)}>{t("update.reviewAvailable", { n: availableCount })}</Button>}
+          {batch?.running ? (
+            <Button onClick={() => setUpdatesOpen(true)}>
+              <RefreshCw size={13} className="animate-spin" /> {t("update.updatingProgress", { n: batchFinished, total: batch.skillIds.length })}
+            </Button>
+          ) : (
+            availableCount > 0 && <Button disabled={maintenance.busy !== null} onClick={() => setUpdatesOpen(true)}>{t("update.reviewAvailable", { n: availableCount })}</Button>
+          )}
           <Button disabled={maintenance.busy !== null || maintenance.checking.size > 0 || eligibleIds.length === 0} title={t("update.checkVisibleTitle")} onClick={() => void maintenance.check(eligibleIds)}>
             <RefreshCw size={13} className={maintenance.checking.size > 0 ? "animate-spin" : ""} /> {maintenance.checking.size > 0 ? t("update.checking") : t("update.checkVisible")}
           </Button>

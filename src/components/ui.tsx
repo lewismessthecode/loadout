@@ -44,11 +44,13 @@ export function Dialog({
   onClose,
   children,
   width = 480,
+  scrollable = true,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   width?: number;
+  scrollable?: boolean;
 }) {
   const { t } = useI18n();
   const root = useRef<HTMLDivElement>(null);
@@ -106,16 +108,16 @@ export function Dialog({
         aria-labelledby={titleId}
         tabIndex={-1}
         style={{ width }}
-        className="max-h-[72vh] overflow-auto rounded-xl border border-line bg-bg shadow-2xl"
+        className="flex max-h-[80vh] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-xl border border-line bg-bg shadow-2xl"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-4 pt-3.5 pb-2">
+        <div className="flex shrink-0 items-center justify-between px-4 pt-3.5 pb-2">
           <h2 id={titleId} className="text-[14px] font-semibold">{title}</h2>
           <button onClick={onClose} aria-label={t("common.close")} className="rounded p-1 text-muted hover:bg-hover hover:text-fg">
             <X size={14} />
           </button>
         </div>
-        <div className="px-4 pb-4">{children}</div>
+        <div className={scrollable ? "min-h-0 flex-1 overflow-y-auto px-4 pb-4" : "flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4"}>{children}</div>
       </div>
     </div>
   );

@@ -2,19 +2,33 @@ import { createContext, useContext, useRef, useState, type ReactNode } from "rea
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { invalidateCatalog } from "./reload";
-import { runUpdateQueue, type UpdateProgress, type UpdateRequest } from "./updateQueue";
+import { isUpdateCancelledError, prepareUpdateProgress, runUpdateQueue, type UpdateProgress, type UpdateRequest } from "./updateQueue";
 import type { UpdateInspection, UpdateOutcome, UpdateState } from "./types";
 
 export type MutationKind = "install" | "remove" | "update";
+export interface UpdateBatch {
+  operationId: string;
+  skillIds: string[];
+  running: boolean;
+  cancelling: boolean;
+  stopped: boolean;
+  progress: Map<string, UpdateProgress>;
+  error: string | null;
+}
 interface Maintenance {
   states: ReadonlyMap<string, UpdateState>;
   outcomes: ReadonlyMap<string, UpdateOutcome>;
   checking: ReadonlySet<string>;
   busy: MutationKind | null;
+  batch: UpdateBatch | null;
   inspectionError: string | null;
   check: (ids: string[]) => Promise<void>;
   apply: (skillId: string, planId: string) => Promise<void>;
   applySelected: (requests: UpdateRequest[], onProgress: (skillId: string, progress: UpdateProgress) => void) => Promise<void>;
+  startBatch: (requests: UpdateRequest[]) => Promise<void>;
+  stopBatch: () => void;
+  clearBatch: () => void;
+  clearBatchItem: (skillId: string) => void;
   run: <T>(kind: MutationKind, action: () => Promise<T>) => Promise<T>;
 }
 
@@ -43,7 +57,9 @@ export function MaintenanceProvider({ children }: { children: ReactNode }) {
   const [checking, setChecking] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<MutationKind | null>(null);
   const [outcomes, setOutcomes] = useState<Map<string, UpdateOutcome>>(new Map());
+  const [batch, setBatch] = useState<UpdateBatch | null>(null);
   const owner = useRef<MutationKind | null>(null);
+  const batchAbort = useRef<AbortController | null>(null);
 
   const run = async <T,>(kind: MutationKind, action: () => Promise<T>): Promise<T> => {
     if (owner.current) throw new Error("Another operation is in progress.");
@@ -71,21 +87,29 @@ export function MaintenanceProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const applyOne = async ({ skillId, planId }: UpdateRequest): Promise<UpdateOutcome> => {
+  const applyOne = async (
+    { skillId, planId }: UpdateRequest,
+    options?: { operationId?: string; emitChange?: boolean; invalidate?: boolean; isCancelled?: () => boolean },
+  ): Promise<UpdateOutcome> => {
     try {
-      const outcome = await api.applyUpdate(planId);
+      const outcome = await api.applyUpdate(planId, {
+        operationId: options?.operationId,
+        emitChange: options?.emitChange,
+      });
       setOutcomes((current) => new Map(current).set(skillId, outcome));
       client.setQueryData<UpdateInspection[]>(["updates"], (previous = []) =>
         mergeInspections(previous, [{ skillId, state: { status: "unchecked" } }]),
       );
       return outcome;
     } catch (error) {
-      client.setQueryData<UpdateInspection[]>(["updates"], (previous = []) =>
-        mergeInspections(previous, [{ skillId, state: { status: "failed", message: String(error) } }]),
-      );
+      if (!(options?.isCancelled?.() || isUpdateCancelledError(error))) {
+        client.setQueryData<UpdateInspection[]>(["updates"], (previous = []) =>
+          mergeInspections(previous, [{ skillId, state: { status: "failed", message: String(error) } }]),
+        );
+      }
       throw error;
     } finally {
-      invalidateCatalog(client);
+      if (options?.invalidate ?? true) invalidateCatalog(client);
     }
   };
 
@@ -95,13 +119,92 @@ export function MaintenanceProvider({ children }: { children: ReactNode }) {
 
   const applySelected = async (requests: UpdateRequest[], onProgress: (skillId: string, progress: UpdateProgress) => void) => {
     if (requests.length === 0) return;
-    await run("update", () => runUpdateQueue({ requests, apply: applyOne, onProgress }));
+    await run("update", async () => {
+      try {
+        await runUpdateQueue({
+          requests,
+          apply: (request) => applyOne(request, { emitChange: false, invalidate: false }),
+          onProgress,
+        });
+      } finally {
+        invalidateCatalog(client);
+      }
+    });
+  };
+
+  const startBatch = async (requests: UpdateRequest[]) => {
+    if (requests.length === 0) return;
+    const operationId = crypto.randomUUID();
+    const controller = new AbortController();
+    batchAbort.current = controller;
+    setBatch((current) => ({
+      operationId,
+      skillIds: [...new Set([...(current?.skillIds ?? []), ...requests.map((r) => r.skillId)])],
+      running: true,
+      cancelling: false,
+      stopped: false,
+      progress: prepareUpdateProgress(current?.progress ?? new Map(), requests),
+      error: null,
+    }));
+    try {
+      await run("update", () =>
+        runUpdateQueue({
+          requests,
+          signal: controller.signal,
+          apply: (request) =>
+            applyOne(request, {
+              operationId,
+              emitChange: false,
+              invalidate: false,
+              isCancelled: () => controller.signal.aborted,
+            }),
+          onProgress: (skillId, item) => {
+            setBatch((current) => {
+              if (!current || current.operationId !== operationId) return current;
+              const next = new Map(current.progress);
+              next.set(skillId, item);
+              return { ...current, progress: next };
+            });
+          },
+        }),
+      );
+    } catch (failure) {
+      setBatch((current) => (current && current.operationId === operationId ? { ...current, error: String(failure) } : current));
+    } finally {
+      batchAbort.current = null;
+      setBatch((current) =>
+        current && current.operationId === operationId
+          ? { ...current, running: false, cancelling: false, stopped: controller.signal.aborted }
+          : current,
+      );
+      invalidateCatalog(client);
+    }
+  };
+
+  const stopBatch = () => {
+    if (!batch?.running || batch.cancelling) return;
+    batchAbort.current?.abort();
+    setBatch((current) => (current ? { ...current, cancelling: true } : current));
+    void api.cancelUpdates(batch.operationId);
+  };
+
+  const clearBatch = () => {
+    setBatch((current) => (current?.running ? current : null));
+  };
+
+  const clearBatchItem = (skillId: string) => {
+    setBatch((current) => {
+      if (!current || !current.progress.has(skillId)) return current;
+      const next = new Map(current.progress);
+      next.delete(skillId);
+      return { ...current, progress: next };
+    });
   };
 
   return (
     <Context.Provider value={{
       states: new Map((inspection.data ?? []).map(({ skillId, state }) => [skillId, state])),
-      outcomes, checking, busy, check, apply, applySelected, run,
+      outcomes, checking, busy, batch, check, apply, applySelected, startBatch, stopBatch, clearBatch, clearBatchItem, run,
       inspectionError: inspection.error ? String(inspection.error) : null,
     }}>
       {children}
